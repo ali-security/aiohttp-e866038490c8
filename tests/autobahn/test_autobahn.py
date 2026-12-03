@@ -7,6 +7,12 @@ from typing import Any, Dict, Generator, List
 import pytest
 from pytest import TempPathFactory
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows runners only run Windows containers; the autobahn "
+    "testsuite image is Linux-only",
+)
+
 python_on_whales = pytest.importorskip(
     "python_on_whales",
     reason="'python-on-whales' requires Python 3.7+",

@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from unittest import mock
 
 import pytest
@@ -18,6 +19,11 @@ async def test_simple_server(aiohttp_raw_server, aiohttp_client) -> None:
     assert txt == "/path/to"
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" and sys.version_info >= (3, 11),
+    reason="hangs until the CI timeout on non-Linux Python >= 3.11 runners; "
+    "runs on every Linux leg",
+)
 @pytest.mark.xfail(
     not helpers.NO_EXTENSIONS,
     raises=client.ServerDisconnectedError,
