@@ -298,6 +298,15 @@ class HeadersParser:
         return (CIMultiDictProxy(headers), tuple(raw_headers))
 
 
+def _is_ascii(value: str) -> bool:
+    """Return True if value is pure ascii (str.isascii() is Python 3.7+)."""
+    try:
+        value.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 class HttpParser(abc.ABC, Generic[_MsgT]):
     lax: ClassVar[bool] = False
 
@@ -598,7 +607,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
 
         # encoding
         enc = headers.get(hdrs.CONTENT_ENCODING)
-        if enc:
+        # .lower() can transform non-ascii characters, so must check ascii first.
+        if enc and _is_ascii(enc):
             enc = enc.lower()
             if enc in ("gzip", "deflate", "br"):
                 encoding = enc
@@ -606,7 +616,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
         # chunking
         te = headers.get(hdrs.TRANSFER_ENCODING)
         if te is not None:
-            if "chunked" == te.lower():
+            # .lower() transforms some non-ascii chars, so must check first.
+            if _is_ascii(te) and "chunked" == te.lower():
                 chunked = True
             else:
                 raise BadHttpMessage("Request has invalid `Transfer-Encoding`")
