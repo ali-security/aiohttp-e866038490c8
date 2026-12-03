@@ -13,6 +13,7 @@ from yarl import URL
 import aiohttp
 from aiohttp import FormData, HttpVersion10, HttpVersion11, TraceConfig, multipart, web
 from aiohttp.hdrs import CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING
+from aiohttp.pytest_plugin import AiohttpClient
 from aiohttp.test_utils import make_mocked_coro
 from aiohttp.typedefs import Handler
 
@@ -1624,8 +1625,8 @@ async def test_app_max_client_size(aiohttp_client) -> None:
     await resp.release()
 
 
-async def test_app_max_client_size_adjusted(aiohttp_client) -> None:
-    async def handler(request):
+async def test_app_max_client_size_adjusted(aiohttp_client: AiohttpClient) -> None:
+    async def handler(request: web.Request) -> web.Response:
         await request.post()
         return web.Response(body=b"ok")
 
@@ -1655,6 +1656,31 @@ async def test_app_max_client_size_adjusted(aiohttp_client) -> None:
     body_size = int(resp_text.split()[-1])
     assert body_size >= custom_max_size
 
+    await resp.release()
+
+
+async def test_app_max_client_size_multipart_cumulative(
+    aiohttp_client: AiohttpClient,
+) -> None:
+    # client_max_size must bound the total of all multipart fields,
+    # not each field on its own.
+    async def handler(request: web.Request) -> web.Response:
+        await request.post()
+        return web.Response(body=b"ok")
+
+    app = web.Application(client_max_size=1024)
+    app.router.add_post("/", handler)
+    client = await aiohttp_client(app)
+
+    with aiohttp.MultipartWriter("form-data") as mpwriter:
+        for i in range(4):
+            part = mpwriter.append("x" * 512)
+            part.set_content_disposition("form-data", name=f"field{i}")
+
+    resp = await client.post("/", data=mpwriter)
+    assert 413 == resp.status
+    resp_text = await resp.text()
+    assert "Maximum request body size 1024 exceeded, actual body size 1536" in resp_text
     await resp.release()
 
 
