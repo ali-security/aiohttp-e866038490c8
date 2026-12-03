@@ -62,7 +62,7 @@ def parser(loop: Any, protocol: Any, request: Any):
         loop,
         2**16,
         max_line_size=8190,
-        max_headers=32768,
+        max_headers=128,
         max_field_size=8190,
     )
 
@@ -81,7 +81,7 @@ def response(loop: Any, protocol: Any, request: Any):
         loop,
         2**16,
         max_line_size=8190,
-        max_headers=32768,
+        max_headers=128,
         max_field_size=8190,
     )
 
@@ -626,13 +626,14 @@ def test_max_header_field_size(parser, size) -> None:
     name = b"t" * size
     text = b"GET /test HTTP/1.1\r\n" + name + b":data\r\n\r\n"
 
-    match = f"400, message:\n  Got more than 8190 bytes \\({size}\\) when reading"
+    match = "400, message:\n  Got more than 8190 bytes when reading"
     with pytest.raises(http_exceptions.LineTooLong, match=match):
-        parser.feed_data(text)
+        for i in range(0, len(text), 5000):  # pragma: no branch
+            parser.feed_data(text[i : i + 5000])
 
 
-def test_max_header_field_size_under_limit(parser) -> None:
-    name = b"t" * 8190
+def test_max_header_size_under_limit(parser: Any) -> None:
+    name = b"t" * 8185
     text = b"GET /test HTTP/1.1\r\n" + name + b":data\r\n\r\n"
 
     messages, upgrade, tail = parser.feed_data(text)
@@ -654,13 +655,101 @@ def test_max_header_value_size(parser, size) -> None:
     name = b"t" * size
     text = b"GET /test HTTP/1.1\r\n" b"data:" + name + b"\r\n\r\n"
 
-    match = f"400, message:\n  Got more than 8190 bytes \\({size}\\) when reading"
+    match = "400, message:\n  Got more than 8190 bytes when reading"
+    with pytest.raises(http_exceptions.LineTooLong, match=match):
+        for i in range(0, len(text), 4000):  # pragma: no branch
+            parser.feed_data(text[i : i + 4000])
+
+
+def test_max_header_combined_size(parser: Any) -> None:
+    k = b"t" * 4100
+    text = b"GET /test HTTP/1.1\r\n" + k + b":" + k + b"\r\n\r\n"
+
+    match = "400, message:\n  Got more than 8190 bytes when reading"
     with pytest.raises(http_exceptions.LineTooLong, match=match):
         parser.feed_data(text)
 
 
-def test_max_header_value_size_under_limit(parser) -> None:
-    value = b"A" * 8190
+@pytest.mark.parametrize("size", [40960, 8191])
+async def test_max_trailer_size(parser: Any, size: int) -> None:
+    value = b"t" * size
+    text = (
+        b"GET /test HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + hex(4000)[2:].encode()
+        + b"\r\n"
+        + b"b" * 4000
+        + b"\r\n0\r\ntest: "
+        + value
+        + b"\r\n\r\n"
+    )
+
+    match = "400, message:\n  Got more than 8190 bytes when reading"
+    with pytest.raises(http_exceptions.LineTooLong, match=match):
+        payload = None
+        for i in range(0, len(text), 3000):  # pragma: no branch
+            messages, upgrade, tail = parser.feed_data(text[i : i + 3000])
+            if messages:
+                payload = messages[0][-1]
+        # Trailers are not seen until payload is read.
+        assert payload is not None
+        await payload.read()
+
+
+@pytest.mark.parametrize("headers,trailers", ((129, 0), (0, 129), (64, 65)))
+async def test_max_headers(parser: Any, headers: int, trailers: int) -> None:
+    text = (
+        b"GET /test HTTP/1.1\r\nTransfer-Encoding: chunked"
+        + b"".join(b"\r\nHeader-%d: Value" % i for i in range(headers))
+        + b"\r\n\r\n4\r\ntest\r\n0"
+        + b"".join(b"\r\nTrailer-%d: Value" % i for i in range(trailers))
+        + b"\r\n\r\n"
+    )
+
+    match = "Too many (headers|trailers) received"
+    with pytest.raises(http_exceptions.BadHttpMessage, match=match):
+        messages, upgrade, tail = parser.feed_data(text)
+        # Trailers are not seen until payload is read.
+        await messages[0][-1].read()
+
+
+def test_max_headers_default(loop: Any, protocol: Any, request_cls: Any) -> None:
+    parser = request_cls(protocol, loop, 2**16)
+    text = (
+        b"GET /test HTTP/1.1\r\n"
+        + b"".join(b"Header-%d: Value\r\n" % i for i in range(129))
+        + b"\r\n"
+    )
+
+    with pytest.raises(http_exceptions.BadHttpMessage, match="Too many headers"):
+        parser.feed_data(text)
+
+
+def test_max_headers_under_limit(parser: Any) -> None:
+    text = (
+        b"GET /test HTTP/1.1\r\n"
+        + b"".join(b"Header-%d: Value\r\n" % i for i in range(120))
+        + b"\r\n"
+    )
+
+    messages, upgrade, tail = parser.feed_data(text)
+    msg = messages[0][0]
+    assert len(msg.headers) == 120
+    assert msg.headers["Header-119"] == "Value"
+
+
+@pytest.mark.parametrize("size", [40960, 8191])
+def test_line_too_long_message_truncated(parser: Any, size: int) -> None:
+    name = b"t" * size
+    text = b"GET /test HTTP/1.1\r\n" + name + b":data\r\n\r\n"
+
+    with pytest.raises(http_exceptions.LineTooLong) as exc_info:
+        parser.feed_data(text)
+    # The offending line must not be echoed back in full.
+    assert len(exc_info.value.message) < 200
+
+
+def test_max_header_value_size_under_limit(parser: Any) -> None:
+    value = b"A" * 8185
     text = b"GET /test HTTP/1.1\r\n" b"data:" + value + b"\r\n\r\n"
 
     messages, upgrade, tail = parser.feed_data(text)
@@ -682,13 +771,14 @@ def test_max_header_value_size_continuation(parser, size) -> None:
     name = b"T" * (size - 5)
     text = b"GET /test HTTP/1.1\r\n" b"data: test\r\n " + name + b"\r\n\r\n"
 
-    match = f"400, message:\n  Got more than 8190 bytes \\({size}\\) when reading"
+    match = "400, message:\n  Got more than 8190 bytes when reading"
     with pytest.raises(http_exceptions.LineTooLong, match=match):
-        parser.feed_data(text)
+        for i in range(0, len(text), 9000):  # pragma: no branch
+            parser.feed_data(text[i : i + 9000])
 
 
-def test_max_header_value_size_continuation_under_limit(parser) -> None:
-    value = b"A" * 8185
+def test_max_header_value_size_continuation_under_limit(parser: Any) -> None:
+    value = b"A" * 8179
     text = b"GET /test HTTP/1.1\r\n" b"data: test\r\n " + value + b"\r\n\r\n"
 
     messages, upgrade, tail = parser.feed_data(text)
@@ -886,13 +976,13 @@ def test_http_request_parser_bad_version_number(parser: Any) -> None:
 @pytest.mark.parametrize("size", [40965, 8191])
 def test_http_request_max_status_line(parser, size) -> None:
     path = b"t" * (size - 5)
-    match = f"400, message:\n  Got more than 8190 bytes \\({size}\\) when reading"
+    match = "400, message:\n  Got more than 8190 bytes when reading"
     with pytest.raises(http_exceptions.LineTooLong, match=match):
         parser.feed_data(b"GET /path" + path + b" HTTP/1.1\r\n\r\n")
 
 
-def test_http_request_max_status_line_under_limit(parser) -> None:
-    path = b"t" * (8190 - 5)
+def test_http_request_max_status_line_under_limit(parser: Any) -> None:
+    path = b"t" * 8172
     messages, upgraded, tail = parser.feed_data(
         b"GET /path" + path + b" HTTP/1.1\r\n\r\n"
     )
@@ -929,13 +1019,13 @@ def test_http_response_parser_utf8(response) -> None:
 @pytest.mark.parametrize("size", [40962, 8191])
 def test_http_response_parser_bad_status_line_too_long(response, size) -> None:
     reason = b"t" * (size - 2)
-    match = f"400, message:\n  Got more than 8190 bytes \\({size}\\) when reading"
+    match = "400, message:\n  Got more than 8190 bytes when reading"
     with pytest.raises(http_exceptions.LineTooLong, match=match):
         response.feed_data(b"HTTP/1.1 200 Ok" + reason + b"\r\n\r\n")
 
 
-def test_http_response_parser_status_line_under_limit(response) -> None:
-    reason = b"O" * 8190
+def test_http_response_parser_status_line_under_limit(response: Any) -> None:
+    reason = b"O" * 8177
     messages, upgraded, tail = response.feed_data(
         b"HTTP/1.1 200 " + reason + b"\r\n\r\n"
     )
@@ -1294,7 +1384,7 @@ def test_parse_bad_method_for_c_parser_raises(loop, protocol):
         loop,
         2**16,
         max_line_size=8190,
-        max_headers=32768,
+        max_headers=128,
         max_field_size=8190,
     )
 
@@ -1398,6 +1488,16 @@ class TestParsePayload:
 
         assert out.is_eof()
         assert b"asdf" == b"".join(out._buffer)
+
+    async def test_parse_chunked_payload_size_line_too_long(self, protocol) -> None:
+        out = aiohttp.StreamReader(protocol, 2**16, loop=None)
+        p = HttpPayloadParser(out, chunked=True, headers_parser=HeadersParser())
+        # A chunk-size line that never ends must not be buffered without limit.
+        p.feed_data(b"4;ext=" + b"x" * 5000)
+        p.feed_data(b"x" * 5000)
+        match = "400, message:\n  Got more than 8190 bytes when reading"
+        with pytest.raises(http_exceptions.LineTooLong, match=match):
+            p.feed_data(b"x" * 5000)
 
     async def test_http_payload_parser_length(self, stream) -> None:
         out = aiohttp.FlowControlDataQueue(

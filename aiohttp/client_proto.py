@@ -143,6 +143,7 @@ class ResponseHandler(BaseProtocol, DataQueue[Tuple[RawResponseMessage, StreamRe
         auto_decompress: bool = True,
         read_timeout: Optional[float] = None,
         read_bufsize: int = 2**16,
+        max_headers: int = 128,
     ) -> None:
         self._skip_payload = skip_payload
 
@@ -158,6 +159,7 @@ class ResponseHandler(BaseProtocol, DataQueue[Tuple[RawResponseMessage, StreamRe
             response_with_body=not skip_payload,
             read_until_eof=read_until_eof,
             auto_decompress=auto_decompress,
+            max_headers=max_headers,
         )
 
         if self._tail:

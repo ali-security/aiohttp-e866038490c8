@@ -229,13 +229,7 @@ class HeadersParser:
 
             bvalue = bvalue.lstrip(b" \t")
             if len(bname) > self.max_field_size:
-                raise LineTooLong(
-                    "request header name {}".format(
-                        bname.decode("utf8", "xmlcharrefreplace")
-                    ),
-                    str(self.max_field_size),
-                    str(len(bname)),
-                )
+                raise LineTooLong(bname[:100] + b"...", self.max_field_size)
             name = bname.decode("utf-8", "surrogateescape")
             if not TOKENRE.fullmatch(name):
                 raise InvalidHeader(bname)
@@ -256,12 +250,9 @@ class HeadersParser:
                 while continuation:
                     header_length += len(line)
                     if header_length > self.max_field_size:
+                        header_line = bname + b": " + b"".join(bvalue_lst)
                         raise LineTooLong(
-                            "request header field {}".format(
-                                bname.decode("utf8", "xmlcharrefreplace")
-                            ),
-                            str(self.max_field_size),
-                            str(header_length),
+                            header_line[:100] + b"...", self.max_field_size
                         )
                     bvalue_lst.append(line)
 
@@ -277,13 +268,8 @@ class HeadersParser:
                 bvalue = b"".join(bvalue_lst)
             else:
                 if header_length > self.max_field_size:
-                    raise LineTooLong(
-                        "request header field {}".format(
-                            bname.decode("utf8", "xmlcharrefreplace")
-                        ),
-                        str(self.max_field_size),
-                        str(header_length),
-                    )
+                    header_line = bname + b": " + bvalue
+                    raise LineTooLong(header_line[:100] + b"...", self.max_field_size)
 
             bvalue = bvalue.strip(b" \t")
             value = bvalue.decode("utf-8", "surrogateescape")
@@ -316,7 +302,7 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
         loop: Optional[asyncio.AbstractEventLoop] = None,
         limit: int = 2**16,
         max_line_size: int = 8190,
-        max_headers: int = 32768,
+        max_headers: int = 128,
         max_field_size: int = 8190,
         timer: Optional[BaseTimerContext] = None,
         code: Optional[int] = None,
@@ -387,6 +373,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
         data_len = len(data)
         start_pos = 0
         loop = self.loop
+        # Once the status/request line has been read, everything is a header.
+        max_line_length = self.max_field_size if self._lines else self.max_line_size
 
         while start_pos < data_len:
 
@@ -404,15 +392,27 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
                     line = data[start_pos:pos]
                     if SEP == b"\n":  # For lax response parsing
                         line = line.rstrip(b"\r")
+                    if len(line) > max_line_length:
+                        raise LineTooLong(line[:100] + b"...", max_line_length)
+
                     self._lines.append(line)
+                    # After processing the status/request line, everything is a header.
+                    max_line_length = self.max_field_size
+
+                    if len(self._lines) > self.max_headers:
+                        raise BadHttpMessage("Too many headers received")
+
                     start_pos = pos + len(SEP)
 
                     # \r\n\r\n found
                     if self._lines[-1] == EMPTY:
+                        max_trailers = self.max_headers - len(self._lines)
                         try:
                             msg: _MsgT = self.parse_message(self._lines)
                         finally:
                             self._lines.clear()
+                        # The next message starts with a status/request line.
+                        max_line_length = self.max_line_size
 
                         def get_content_length() -> Optional[int]:
                             # payload length
@@ -462,6 +462,9 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
                                 auto_decompress=self._auto_decompress,
                                 lax=self.lax,
                                 headers_parser=self._headers_parser,
+                                max_line_size=self.max_line_size,
+                                max_field_size=self.max_field_size,
+                                max_trailers=max_trailers,
                             )
                             if not payload_parser.done:
                                 self._payload_parser = payload_parser
@@ -482,6 +485,9 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
                                 auto_decompress=self._auto_decompress,
                                 lax=self.lax,
                                 headers_parser=self._headers_parser,
+                                max_line_size=self.max_line_size,
+                                max_field_size=self.max_field_size,
+                                max_trailers=max_trailers,
                             )
                         else:
                             if (
@@ -507,6 +513,9 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
                                     auto_decompress=self._auto_decompress,
                                     lax=self.lax,
                                     headers_parser=self._headers_parser,
+                                    max_line_size=self.max_line_size,
+                                    max_field_size=self.max_field_size,
+                                    max_trailers=max_trailers,
                                 )
                                 if not payload_parser.done:
                                     self._payload_parser = payload_parser
@@ -516,6 +525,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
                         messages.append((msg, payload))
                 else:
                     self._tail = data[start_pos:]
+                    if len(self._tail) > max_line_length:
+                        raise LineTooLong(self._tail[:100] + b"...", max_line_length)
                     data = EMPTY
                     break
 
@@ -653,11 +664,6 @@ class HttpRequestParser(HttpParser[RawRequestMessage]):
         except ValueError:
             raise BadStatusLine(line) from None
 
-        if len(path) > self.max_line_size:
-            raise LineTooLong(
-                "Status line is too long", str(self.max_line_size), str(len(path))
-            )
-
         # method
         if not TOKENRE.fullmatch(method):
             raise BadStatusLine(method)
@@ -756,11 +762,6 @@ class HttpResponseParser(HttpParser[RawResponseMessage]):
         except ValueError:
             reason = ""
 
-        if len(reason) > self.max_line_size:
-            raise LineTooLong(
-                "Status line is too long", str(self.max_line_size), str(len(reason))
-            )
-
         # version
         match = VERSRE.match(version)
         if match is None:
@@ -813,6 +814,9 @@ class HttpPayloadParser:
         lax: bool = False,
         *,
         headers_parser: HeadersParser,
+        max_line_size: int = 8190,
+        max_field_size: int = 8190,
+        max_trailers: int = 128,
     ) -> None:
         self._length = 0
         self._type = ParseState.PARSE_NONE
@@ -822,6 +826,9 @@ class HttpPayloadParser:
         self._auto_decompress = auto_decompress
         self._lax = lax
         self._headers_parser = headers_parser
+        self._max_line_size = max_line_size
+        self._max_field_size = max_field_size
+        self._max_trailers = max_trailers
         self._trailer_lines: List[bytes] = []
         self.done = False
 
@@ -896,6 +903,15 @@ class HttpPayloadParser:
         # Chunked transfer encoding parser
         elif self._type == ParseState.PARSE_CHUNKED:
             if self._chunk_tail:
+                # We should never have a tail if we're inside the payload body.
+                assert self._chunk != ChunkState.PARSE_CHUNKED_CHUNK
+                # We should check the length is sane.
+                max_line_length = self._max_line_size
+                if self._chunk == ChunkState.PARSE_TRAILERS:
+                    max_line_length = self._max_field_size
+                if len(self._chunk_tail) > max_line_length:
+                    raise LineTooLong(self._chunk_tail[:100] + b"...", max_line_length)
+
                 chunk = self._chunk_tail + chunk
                 self._chunk_tail = b""
 
@@ -980,7 +996,14 @@ class HttpPayloadParser:
                     chunk = chunk[pos + len(SEP) :]
                     if SEP == b"\n":  # For lax response parsing
                         line = line.rstrip(b"\r")
+
+                    if len(line) > self._max_field_size:
+                        raise LineTooLong(line[:100] + b"...", self._max_field_size)
+
                     self._trailer_lines.append(line)
+
+                    if len(self._trailer_lines) > self._max_trailers:
+                        raise BadHttpMessage("Too many trailers received")
 
                     # \r\n\r\n found, end of stream
                     if self._trailer_lines[-1] == b"":
