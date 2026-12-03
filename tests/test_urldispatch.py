@@ -1,5 +1,6 @@
 import os
 import pathlib
+import platform
 import re
 from collections.abc import Container, Iterable, Mapping, MutableMapping, Sized
 from urllib.parse import unquote
@@ -967,6 +968,41 @@ async def test_405_for_resource_adapter(router) -> None:
     resource = router.add_static("/st", os.path.dirname(aiohttp.__file__))
     ret = await resource.resolve(make_mocked_request("POST", "/st/abc.py"))
     assert (None, {"HEAD", "GET"}) == ret
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Different path formats")
+async def test_static_resource_outside_traversal(router) -> None:
+    """Test relative path traversing outside root does not resolve."""
+    static_file = pathlib.Path(aiohttp.__file__)
+    request_path = "/st" + "/.." * (len(static_file.parts) - 2) + str(static_file)
+    assert pathlib.Path(request_path).resolve() == static_file
+
+    resource = router.add_static("/st", static_file.parent)
+    ret = await resource.resolve(make_mocked_request("GET", request_path))
+    # Should not resolve, otherwise filesystem information may be leaked.
+    assert (None, set()) == ret
+
+
+async def test_static_resource_traversal_back_into_root(router) -> None:
+    """Test traversing outside root and back into it does not resolve."""
+    static_file = pathlib.Path(aiohttp.__file__)
+    resource = router.add_static("/st", static_file.parent)
+    request_path = "/st/../{}/{}".format(static_file.parent.name, static_file.name)
+    for method in ("GET", "POST"):
+        ret = await resource.resolve(make_mocked_request(method, request_path))
+        # Should not resolve, otherwise filesystem information may be leaked.
+        assert (None, set()) == ret
+
+
+async def test_static_resource_inner_dot_segments(router) -> None:
+    """Test dot segments that stay inside the static root still resolve."""
+    static_file = pathlib.Path(aiohttp.__file__)
+    resource = router.add_static("/st", static_file.parent)
+    request_path = "/st/sub/../" + static_file.name
+    ret = await resource.resolve(make_mocked_request("GET", request_path))
+    assert ret[0] is not None
+    assert ret[0]["filename"] == "sub/../" + static_file.name
+    assert {"HEAD", "GET"} == ret[1]
 
 
 async def test_check_allowed_method_for_found_resource(router) -> None:

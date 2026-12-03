@@ -309,6 +309,48 @@ async def test_follow_symlink_directory_traversal_after_normalization(
     await client.close()
 
 
+@pytest.mark.parametrize("prefix", ["/static", "/"])
+async def test_static_traversal_below_root(tmp_path, aiohttp_client, prefix) -> None:
+    # Tests that a request traversing below the static root does not resolve,
+    # even when it leads back into the static root, otherwise the existence
+    # of path components outside the static root may be leaked.
+    static_dir = tmp_path / "static_dir"
+    static_dir.mkdir()
+    (static_dir / "file.txt").write_text("public")
+
+    app = web.Application()
+    app.router.add_static(prefix, str(static_dir))
+    client = await aiohttp_client(app)
+
+    base = prefix.rstrip("/")
+    r = await client.get(base + "/file.txt")
+    assert r.status == 200
+    assert (await r.text()) == "public"
+
+    request_paths = [
+        base + "/../static_dir/file.txt",
+        base + "/sub/../../static_dir/file.txt",
+        base + "/%2e%2e/static_dir/file.txt",
+        base + "/%2E%2E/static_dir/file.txt",
+        base + "/..%2Fstatic_dir%2Ffile.txt",
+    ]
+    if sys.platform != "win32":
+        request_paths.append(
+            base + "/.." * len(static_dir.parts) + static_dir.as_posix() + "/file.txt"
+        )
+
+    await client.start_server()
+    # We need to use a raw socket to test this, as the client will normalize
+    # the path before sending it to the server.
+    for request_path in request_paths:
+        reader, writer = await asyncio.open_connection(client.host, client.port)
+        writer.write(f"GET {request_path} HTTP/1.1\r\n\r\n".encode())
+        response = await reader.readuntil(b"\r\n\r\n")
+        assert b"404 Not Found" in response, request_path
+        writer.close()
+    await client.close()
+
+
 @pytest.mark.parametrize(
     "dir_name,filename,data",
     [
@@ -413,6 +455,7 @@ async def test_unauthorized_folder_access(tmp_dir_path, aiohttp_client) -> None:
 
     with mock.patch("pathlib.Path.__new__") as path_constructor:
         path = MagicMock()
+        path.anchor = ""
         path.joinpath.return_value = path
         path.resolve.return_value = path
         path.iterdir.return_value.__iter__.side_effect = PermissionError()
@@ -485,6 +528,7 @@ async def test_access_special_resource(tmp_dir_path, aiohttp_client) -> None:
         special.is_file.return_value = False
 
         path = MagicMock()
+        path.anchor = ""
         path.joinpath.side_effect = lambda p: (special if p == "special" else path)
         path.resolve.return_value = path
         special.resolve.return_value = special
@@ -497,7 +541,7 @@ async def test_access_special_resource(tmp_dir_path, aiohttp_client) -> None:
 
         # Request the root of the static directory.
         r = await client.get("/special")
-        assert r.status == 403
+        assert r.status == 404
 
 
 async def test_partially_applied_handler(aiohttp_client) -> None:
@@ -731,7 +775,7 @@ async def test_static_absolute_url(aiohttp_client, tmpdir) -> None:
     app.router.add_static("/static", here)
     client = await aiohttp_client(app)
     resp = await client.get("/static/" + str(fname))
-    assert resp.status == 403
+    assert resp.status == 404
 
 
 async def test_for_issue_5250(aiohttp_client: Any, tmp_path: Any) -> None:

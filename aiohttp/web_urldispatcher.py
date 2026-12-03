@@ -7,6 +7,7 @@ import html
 import inspect
 import keyword
 import os
+import platform
 import re
 import warnings
 from contextlib import contextmanager
@@ -85,6 +86,7 @@ ROUTE_RE: Final[Pattern[str]] = re.compile(
 )
 PATH_SEP: Final[str] = re.escape("/")
 
+IS_WINDOWS: Final[bool] = platform.system() == "Windows"
 
 _ExpectHandler = Callable[[Request], Awaitable[None]]
 _Resolve = Tuple[Optional["UrlMappingMatchInfo"], Set[str]]
@@ -648,10 +650,21 @@ class StaticResource(PrefixResource):
         if not path.startswith(self._prefix2) and path != self._prefix:
             return None, set()
 
+        filename = _unquote_path(path[len(self._prefix) + 1 :])
+        # We normalise here to avoid matches that traverse below the static root.
+        # e.g. /static/../../../../home/user/webapp/static/
+        # The decoded filename is checked so that percent-encoded dot segments
+        # (e.g. /static/%2e%2e/) are caught as well.
+        norm_filename = os.path.normpath(filename)
+        if IS_WINDOWS:
+            norm_filename = norm_filename.replace("\\", "/")
+        if norm_filename == ".." or norm_filename.startswith("../"):
+            return None, set()
+
         if method not in allowed_methods:
             return None, allowed_methods
 
-        match_dict = {"filename": _unquote_path(path[len(self._prefix) + 1 :])}
+        match_dict = {"filename": filename}
         return (UrlMappingMatchInfo(match_dict, self._routes[method]), allowed_methods)
 
     def __len__(self) -> int:
@@ -661,14 +674,13 @@ class StaticResource(PrefixResource):
         return iter(self._routes.values())
 
     async def _handle(self, request: Request) -> StreamResponse:
-        rel_url = request.match_info["filename"]
+        filename = request.match_info["filename"]
         try:
-            filename = Path(rel_url)
-            if filename.anchor:
-                # rel_url is an absolute name like
+            if Path(filename).anchor:
+                # filename is an absolute name like
                 # /static/\\machine_name\c$ or /static/D:\path
                 # where the static dir is totally different
-                raise HTTPForbidden()
+                raise HTTPNotFound()
             unresolved_path = self._directory.joinpath(filename)
             if self._follow_symlinks:
                 normalized_path = Path(os.path.normpath(unresolved_path))
@@ -680,7 +692,7 @@ class StaticResource(PrefixResource):
         except (ValueError, FileNotFoundError) as error:
             # relatively safe
             raise HTTPNotFound() from error
-        except HTTPForbidden:
+        except HTTPNotFound:
             raise
         except Exception as error:
             # perm error or other kind!

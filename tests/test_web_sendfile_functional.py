@@ -515,7 +515,7 @@ async def test_static_file_directory_traversal_attack(aiohttp_client) -> None:
 
     url_abspath = "/static/" + os.path.abspath(os.path.join(dirname, relpath))
     resp = await client.get(url_abspath)
-    assert 403 == resp.status
+    assert 404 == resp.status
     await resp.release()
 
     await client.close()
