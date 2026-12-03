@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import zlib
 from typing import Any, Dict, List
 from unittest import mock
 from urllib.parse import quote
@@ -14,6 +15,7 @@ import aiohttp
 from aiohttp import http_exceptions, streams
 from aiohttp.base_protocol import BaseProtocol
 from aiohttp.http_parser import (
+    DEFAULT_MAX_DECOMPRESS_SIZE,
     NO_EXTENSIONS,
     DeflateBuffer,
     HeadersParser,
@@ -1572,3 +1574,92 @@ class TestDeflateBuffer:
         dbuf.feed_eof()
 
         assert buf.at_eof()
+
+    async def test_decompress_size_limit(self, stream) -> None:
+        buf = aiohttp.FlowControlDataQueue(
+            stream, 2**16, loop=asyncio.get_event_loop()
+        )
+        dbuf = DeflateBuffer(buf, "deflate", max_decompress_size=1024)
+
+        original = b"A" * (2**20)
+        compressed = zlib.compress(original)
+
+        with pytest.raises(http_exceptions.ContentEncodingError):
+            dbuf.feed_data(compressed, len(compressed))
+
+    async def test_decompress_size_limit_gzip(self, stream) -> None:
+        buf = aiohttp.FlowControlDataQueue(
+            stream, 2**16, loop=asyncio.get_event_loop()
+        )
+        dbuf = DeflateBuffer(buf, "gzip", max_decompress_size=1024)
+
+        compressor = zlib.compressobj(wbits=16 + zlib.MAX_WBITS)
+        compressed = compressor.compress(b"A" * (2**20)) + compressor.flush()
+
+        with pytest.raises(http_exceptions.ContentEncodingError):
+            dbuf.feed_data(compressed, len(compressed))
+        assert not buf._buffer
+
+    @pytest.mark.skipif(brotli is None, reason="brotli is not installed")
+    async def test_decompress_size_limit_brotli(self, stream) -> None:
+        buf = aiohttp.FlowControlDataQueue(
+            stream, 2**16, loop=asyncio.get_event_loop()
+        )
+        dbuf = DeflateBuffer(buf, "br", max_decompress_size=1024)
+
+        compressed = brotli.compress(b"A" * (2**20))
+
+        with pytest.raises(http_exceptions.ContentEncodingError):
+            dbuf.feed_data(compressed, len(compressed))
+        assert not buf._buffer
+
+    @pytest.mark.parametrize("encoding", ["deflate", "gzip"])
+    async def test_http_payload_decompression_bomb(
+        self, stream, encoding: str
+    ) -> None:
+        # A ~64 KiB body that inflates past the default 32 MiB limit.
+        wbits = 16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS
+        compressor = zlib.compressobj(wbits=wbits)
+        original = b"A" * (2 * DEFAULT_MAX_DECOMPRESS_SIZE)
+        compressed = compressor.compress(original) + compressor.flush()
+        assert len(compressed) < 2**18
+
+        out = aiohttp.FlowControlDataQueue(
+            stream, 2**16, loop=asyncio.get_event_loop()
+        )
+        p = HttpPayloadParser(
+            out,
+            length=len(compressed),
+            compression=encoding,
+            headers_parser=HeadersParser(),
+        )
+
+        with pytest.raises(http_exceptions.ContentEncodingError):
+            p.feed_data(compressed)
+        assert not out._buffer
+
+    @pytest.mark.parametrize(
+        "chunk_size",
+        [1024, 2**14, 2**16],
+        ids=["1KB", "16KB", "64KB"],
+    )
+    async def test_streaming_decompress_large_payload(
+        self, stream, chunk_size: int
+    ) -> None:
+        original = b"A" * (3 * 2**20)
+        compressed = zlib.compress(original)
+
+        buf = aiohttp.FlowControlDataQueue(
+            stream, 2**16, loop=asyncio.get_event_loop()
+        )
+        dbuf = DeflateBuffer(buf, "deflate")
+
+        for i in range(0, len(compressed), chunk_size):
+            chunk = compressed[i : i + chunk_size]
+            dbuf.feed_data(chunk, len(chunk))
+
+        dbuf.feed_eof()
+
+        result = b"".join(d for d, _ in buf._buffer)
+        assert len(result) == len(original)
+        assert result == original

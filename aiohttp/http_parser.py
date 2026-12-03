@@ -48,12 +48,72 @@ if sys.version_info >= (3, 8):
 else:
     from typing_extensions import Literal
 
-try:
-    import brotli
+import importlib
+import importlib.util
+from types import ModuleType
 
-    HAS_BROTLI = True
-except ImportError:  # pragma: no cover
-    HAS_BROTLI = False
+
+def _import_system_brotli() -> Optional[ModuleType]:
+    for name in ("brotlicffi", "brotli"):
+        try:
+            if importlib.util.find_spec(name) is None:
+                continue
+        except (ImportError, ValueError):  # pragma: no cover
+            continue
+        try:
+            return importlib.import_module(name)
+        except Exception:  # pragma: no cover
+            return None
+    return None
+
+
+def _brotli_has_max_length_cap(mod: ModuleType) -> bool:
+    try:
+        return tuple(int(p) for p in mod.__version__.split(".")[:2]) >= (1, 2)
+    except Exception:  # pragma: no cover
+        return False
+
+
+def _import_vendored_brotli() -> Optional[ModuleType]:
+    try:
+        from ._vendored import brotli as vendored_brotli
+    except ImportError:  # pragma: no cover
+        # The vendored extension is optional outside of CPython. Without it
+        # the system module lacks the output cap, so "br" fails closed.
+        return _brotli
+
+    return vendored_brotli
+
+
+_brotli: Optional[ModuleType] = _import_system_brotli()
+HAS_BROTLI = _brotli is not None
+
+if _brotli is not None and not _brotli_has_max_length_cap(_brotli):
+    _brotli_decompressor: Optional[ModuleType] = _import_vendored_brotli()
+else:
+    _brotli_decompressor = _brotli
+
+DEFAULT_MAX_DECOMPRESS_SIZE = 2**25  # 32 MiB
+
+
+class BrotliDecompressor:
+    def __init__(self) -> None:
+        if not HAS_BROTLI or _brotli_decompressor is None:  # pragma: no cover
+            raise ContentEncodingError(
+                "Can not decode content-encoding: brotli (br). "
+                "Please install `Brotli`"
+            )
+        self._obj = _brotli_decompressor.Decompressor()
+
+    def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+        if hasattr(self._obj, "decompress"):
+            return cast(bytes, self._obj.decompress(data, max_length))
+        return cast(bytes, self._obj.process(data, max_length))
+
+    def flush(self) -> bytes:
+        if hasattr(self._obj, "flush"):
+            return cast(bytes, self._obj.flush())
+        return b""
 
 
 __all__ = (
@@ -936,11 +996,17 @@ class DeflateBuffer:
 
     decompressor: Any
 
-    def __init__(self, out: StreamReader, encoding: Optional[str]) -> None:
+    def __init__(
+        self,
+        out: StreamReader,
+        encoding: Optional[str],
+        max_decompress_size: int = DEFAULT_MAX_DECOMPRESS_SIZE,
+    ) -> None:
         self.out = out
         self.size = 0
         self.encoding = encoding
         self._started_decoding = False
+        self._max_decompress_size = max_decompress_size
 
         if encoding == "br":
             if not HAS_BROTLI:  # pragma: no cover
@@ -948,25 +1014,7 @@ class DeflateBuffer:
                     "Can not decode content-encoding: brotli (br). "
                     "Please install `Brotli`"
                 )
-
-            class BrotliDecoder:
-                # Supports both 'brotlipy' and 'Brotli' packages
-                # since they share an import name. The top branches
-                # are for 'brotlipy' and bottom branches for 'Brotli'
-                def __init__(self) -> None:
-                    self._obj = brotli.Decompressor()
-
-                def decompress(self, data: bytes) -> bytes:
-                    if hasattr(self._obj, "decompress"):
-                        return cast(bytes, self._obj.decompress(data))
-                    return cast(bytes, self._obj.process(data))
-
-                def flush(self) -> bytes:
-                    if hasattr(self._obj, "flush"):
-                        return cast(bytes, self._obj.flush())
-                    return b""
-
-            self.decompressor = BrotliDecoder()
+            self.decompressor = BrotliDecompressor()
         else:
             zlib_mode = 16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS
             self.decompressor = zlib.decompressobj(wbits=zlib_mode)
@@ -993,13 +1041,21 @@ class DeflateBuffer:
             self.decompressor = zlib.decompressobj(wbits=-zlib.MAX_WBITS)
 
         try:
-            chunk = self.decompressor.decompress(chunk)
+            chunk = self.decompressor.decompress(
+                chunk, max_length=self._max_decompress_size + 1
+            )
         except Exception:
             raise ContentEncodingError(
                 "Can not decode content-encoding: %s" % self.encoding
             )
 
         self._started_decoding = True
+
+        if len(chunk) > self._max_decompress_size:
+            raise ContentEncodingError(
+                "Decompressed data exceeds the configured limit of %d bytes"
+                % self._max_decompress_size
+            )
 
         if chunk:
             self.out.feed_data(chunk, len(chunk))
